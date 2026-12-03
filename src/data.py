@@ -1,22 +1,13 @@
 import os
 import random
-
 import torch
 import torch.distributed as dist
 from torch.utils.data import DataLoader, Dataset
 from torch.utils.data.distributed import DistributedSampler
 from transformers import AutoTokenizer
 
-
 class ProcessedBatchDataset(Dataset):
-    def __init__(
-        self,
-        data_dir,
-        batch_size=64,
-        original_batch_size=256,
-        pad_token_id=1,
-        shuffle=False,
-    ):
+    def __init__(self, data_dir, batch_size=64, original_batch_size=256, pad_token_id=1, shuffle=False):
         self.data_dir = data_dir
         self.batch_size = original_batch_size
         self.sub_batch_size = batch_size
@@ -54,7 +45,6 @@ class ProcessedBatchDataset(Dataset):
             for item in full_batch
         ]
         return self.trim_sub_batch(sub_batch)
-
 
 class NestedProcessedBatchDataset(ProcessedBatchDataset):
     def __init__(
@@ -140,12 +130,8 @@ def get_processed_test_dataloader(
     )
 
 
-def get_processed_dataloader(
-    data_dir, batch_size=64, num_workers=0, shuffle=False, pad_token_id=1
-):
-    dataset = ProcessedBatchDataset(
-        data_dir, batch_size, pad_token_id=pad_token_id, shuffle=shuffle
-    )
+def get_processed_dataloader(data_dir, batch_size=64, num_workers=0, shuffle=False, pad_token_id=1):
+    dataset = ProcessedBatchDataset(data_dir, batch_size, pad_token_id=pad_token_id, shuffle=shuffle)
     if dist.is_available() and dist.is_initialized():
         sampler = DistributedSampler(dataset, shuffle=False, drop_last=True)
     else:
@@ -191,7 +177,6 @@ def get_nested_processed_dataloader(
         pin_memory=True,
         persistent_workers=True,
     )
-
 
 def get_dataloaders(cfg):
     batch_size = cfg.train.batch_size

@@ -1,6 +1,5 @@
 import torch
 
-
 def get_deletion_log_alignments(X_0, X_m, pad_id=-1):
     assert X_0.ndim == 2
     b, m, n = X_0.shape[0], X_0.shape[1], X_m.shape[1]
@@ -43,7 +42,6 @@ def get_deletion_log_alignments(X_0, X_m, pad_id=-1):
         log_deletion_alignments, dim=1
     ) - M.log()
 
-
 def get_deletion_alignments(X_0, X_m, pad_id=-1):
     log_deletion_alignments, log_full_alignments = get_deletion_log_alignments(
         X_0, X_m, pad_id
@@ -51,7 +49,6 @@ def get_deletion_alignments(X_0, X_m, pad_id=-1):
     return log_deletion_alignments.to(torch.float64).exp(), log_full_alignments.to(
         torch.float64
     ).exp()
-
 
 def log_ali(X_0, X_m, pad_id=-1):
     assert X_0.ndim == 2
@@ -75,11 +72,9 @@ def log_ali(X_0, X_m, pad_id=-1):
     log_alignments = log_prefix_dp[range(b), X_m_lengths, X_0_lengths]
     return log_alignments
 
-
 def ali(X_0, X_m, pad_id=-1):
     log_alignments = log_ali(X_0, X_m, pad_id)
     return log_alignments.to(torch.float64).exp()
-
 
 if __name__ == "__main__":
     normalize = lambda arr: arr / arr.sum(dim=-1, keepdims=True)

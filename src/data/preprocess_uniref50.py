@@ -2,9 +2,19 @@ import os
 
 import torch
 import tqdm
-from sequence_models.datasets import UniRefDataset
-from torch.utils.data import DataLoader
-from uniref_preprocessor import BatchProcessor, set_seed
+from torch.utils.data import DataLoader, Dataset
+
+class PPBindersDataset(Dataset):
+    def __init__(self, csv_path):
+        self.df = pd.read_csv(csv_path)
+        self.df = self.df.sample(frac=1).reset_index(drop=True)
+    def __len__(self):
+        return len(self.df)
+    def __getitem__(self, idx):
+        row = self.df.iloc[idx]
+        target = str(row["receptor"])
+        binder = str(row["binder"])
+        return target, binder
 
 num_train_batches = 50
 num_test_batches = 10
@@ -13,7 +23,7 @@ batch_size = 256
 save_dir = "data/uniref50_processed"
 seed = 0
 
-set_seed(seed)
+
 
 bp = BatchProcessor()
 bp.p0 = torch.load("p0.pt")

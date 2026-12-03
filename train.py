@@ -1,7 +1,5 @@
 import glob
 import os
-
-import certifi
 import hydra
 import pytorch_lightning as pl
 import torch
@@ -15,15 +13,13 @@ from pytorch_lightning.strategies import DDPStrategy
 from pytorch_lightning.utilities import rank_zero_only
 from transformers import AutoTokenizer
 
-from data import get_dataloaders
-from SCISOR.faesm import FAESM_Base
-from SCISOR.shortening_scud import ShorteningSCUD
-
-os.environ["SSL_CERT_FILE"] = certifi.where()
-
+from PepSCISOR.src.data import get_dataloaders
+from src.faesm import FAESM_Base
+from src.pep_scisor import PepSCISOR
 
 @hydra.main(version_base=None, config_path="configs", config_name="basic")
 def train(cfg: DictConfig) -> None:
+    set_seed(seed)
     @rank_zero_only
     def init_wandb():
         wandb.login()
@@ -56,13 +52,11 @@ def train(cfg: DictConfig) -> None:
             else {}
         )
 
-        model = ShorteningSCUD(
+        model = PepSCISOR(
             FAESM_Base,
             nn_params,
             num_classes=len(tokenizer) if tokenizer else cfg.data.N,
-            forward_kwargs=OmegaConf.to_container(
-                cfg.model.forward_kwargs, resolve=True
-            ),
+            forward_kwargs=OmegaConf.to_container(cfg.model.forward_kwargs, resolve=True),
             gen_trans_step=cfg.sampling.gen_trans_step,
             t_max=cfg.model.t_max,
             seed=cfg.model.seed,
@@ -75,7 +69,7 @@ def train(cfg: DictConfig) -> None:
         ckpt_path = max(
             glob.glob(os.path.join(ckpt_path, "*.ckpt")), key=os.path.getmtime
         )
-        model = ShorteningSCUD.load_from_checkpoint(ckpt_path)
+        model = PepSCISOR.load_from_checkpoint(ckpt_path)
 
     # Set up model
     model.p0 = torch.load("p0.pt")
@@ -133,7 +127,6 @@ def train(cfg: DictConfig) -> None:
     )
     trainer.fit(lightning_model, train_dataloader, test_dataloader, ckpt_path=ckpt_path)
     wandb.finish()
-
 
 if __name__ == "__main__":
     train()

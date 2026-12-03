@@ -2,7 +2,6 @@ from torch import nn
 
 from .esm import FAEsmForMaskedLM
 
-
 class FAESM_Base(nn.Module):
     def __init__(self, hf_model_name="esm2_t6_8M_UR50D", **kwargs):
         super().__init__()
