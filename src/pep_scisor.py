@@ -12,10 +12,10 @@ import torch.nn.functional as F
 from torch.amp import autocast
 import math
 from torch.nn.utils.rnn import pad_sequence
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, AutoModelForMaskedLM
 
 from src.alignments import get_deletion_log_alignments, log_ali
-from src.utils import kls_probs, kls_probs_both
+from src.utils import kls_probs
 from src.faesm import FAESM_Base
 
 def get_gif(sample_x, sample_a, model, gen_trans_step, batch_size):
@@ -77,7 +77,7 @@ def get_text(model, n_samples, sample_length, gen_trans_step, temperature=1, K=0
 #     return transitions
 
 class PepSCISOR(pl.LightningModule):
-    def __init__(self, x0_model_class, nn_params, num_classes: int = 10, forward_kwargs={}, schedule_type="cos", gamma=0, t_max=0.999, lr=1e-3, gen_trans_step=1000, n_gen_images=4, grad_clip_val=1, weight_decay=0, seed=0, n_stat_samples=2e6, tokenizer=None, T=0.9, alpha_rate=1.1, device="cuda", max_len=1024, fixed_t=True, **kwargs):
+    def __init__(self, x0_model_class, nn_params, num_classes: int = 10, forward_kwargs={}, schedule_type="cos", gamma=0, t_max=0.999, lr=1e-3, gen_trans_step=1000, n_gen_images=4, grad_clip_val=1, weight_decay=0, seed=0, n_stat_samples=2e6, tokenizer=None, alpha_rate=1.1, device="cuda", max_len=1024, fixed_t=True, **kwargs):
         super().__init__()
         self.save_hyperparameters(ignore=["tokenizer"])
         self.lr = lr
@@ -107,12 +107,10 @@ class PepSCISOR(pl.LightningModule):
         self.structured_forward_process = (forward_kwargs["structured"] if "structured" in forward_kwargs else False)
         self.rao_blackwellize = (forward_kwargs["rao_blackwellize"] if "rao_blackwellize" in forward_kwargs else False)
         
-        self.t_max = T
         self.fixed_t = fixed_t
         rate = 1 / alpha_rate
         self.alpha = lambda t: (1 - t) ** rate
         self.beta = lambda t: rate / (1 - t)
-        # self.device = device
         self.max_len = max_len
 
         self.tokenizer = AutoTokenizer.from_pretrained("facebook/esm2_t6_8M_UR50D")
@@ -121,6 +119,9 @@ class PepSCISOR(pl.LightningModule):
         self.choices = list(range(4, 24))
         
         self.p0 = torch.load("data/p0.pt")
+        
+        self.target_encoder = AutoModelForMaskedLM.from_pretrained("fredzzp/esm2_t33_650M_UR50D", trust_remote_code=True).to(self.device).eval().half()
+        self.target_tokenizer = AutoTokenizer.from_pretrained("fredzzp/esm2_t33_650M_UR50D")
     
     def q_posterior_log_probs(self, x_0, x_t):
         log_alignments = get_deletion_log_alignments(x_0, x_t, pad_id=self.pad_token_id)[0]
@@ -128,17 +129,13 @@ class PepSCISOR(pl.LightningModule):
         log_probs = log_alignments - log_alignments_sum
         return log_probs
 
-    def forward_preprocessed(self, x, t, S, x_t, log_alignments):
+    def forward_preprocessed(self, x, t, S, x_t, log_alignments, target_conditioning):
         log_alignments_sum = torch.logsumexp(log_alignments, dim=1, keepdims=True)
         true_q_posterior_log_probs = log_alignments - log_alignments_sum
         true_q_posterior_probs = torch.nan_to_num(true_q_posterior_log_probs.exp(), 0)
 
-        if self.window_size is not None and x_t.shape[1] > self.window_size:
-            full_probs = self.predict_with_windows(x_t, t, S)
-            kl = kls_probs_both(true_q_posterior_probs, full_probs)
-        else:
-            pred_q_posterior_logits = self.model_predict(x_t, t, None, S)
-            kl = kls_probs(true_q_posterior_probs, pred_q_posterior_logits)
+        pred_q_posterior_logits = self.model_predict(x_t, t, None, S, target_conditioning)
+        kl = kls_probs(true_q_posterior_probs, pred_q_posterior_logits)
 
         weight = self.beta(t) / (1 - self.alpha(t))
 
@@ -156,17 +153,12 @@ class PepSCISOR(pl.LightningModule):
 
     def forward(self, x, attn_mask=None):
         t, S, x_t = self.sample_point(x, attn_mask)
-        b, l = x_t.shape
 
         true_q_posterior_log_probs = self.q_posterior_log_probs(x, x_t)
         true_q_posterior_probs = torch.nan_to_num(true_q_posterior_log_probs.exp(), 0)
 
-        if self.window_size is not None and l > self.window_size:
-            full_probs = self.predict_with_windows(x_t, t, S)
-            kl = kls_probs_both(true_q_posterior_probs, full_probs)
-        else:
-            pred_q_posterior_logits = self.model_predict(x_t, t, attn_mask, S)
-            kl = kls_probs(true_q_posterior_probs, pred_q_posterior_logits)
+        pred_q_posterior_logits = self.model_predict(x_t, t, attn_mask, S)
+        kl = kls_probs(true_q_posterior_probs, pred_q_posterior_logits)
 
         weight = self.beta(t) / (1 - self.alpha(t))
 
@@ -183,39 +175,18 @@ class PepSCISOR(pl.LightningModule):
             "x_0_length": (x != self.pad_token_id).sum(dim=1).float().mean() - 2,
         }
 
-    def model_predict(self, x_t, t, attn_mask, S=None):
+    def model_predict(self, x_t, t, attn_mask, S=None, target_conditioning=None):
         attn_mask = (x_t != self.pad_token_id).int()
         with autocast("cuda", dtype=torch.bfloat16):
-            preds = self.x0_model(x_t, t, attn_mask, S)
+            preds = self.x0_model(x_t, t, attn_mask, S, target_conditioning)
         return preds.to(torch.float32)
 
-    def predict_with_windows(self, x_t, t, S):
-        rows = torch.arange(x_t.size(0), device=x_t.device).unsqueeze(1)
-        cols = self.get_window_indices(x_t)
-
-        model_preds = self.model_predict(x_t[rows, cols], t, None, S)
-        model_pred_probs = F.softmax(model_preds, dim=-1)
-
-        full_lengths = (x_t != self.pad_token_id).sum(dim=1).unsqueeze(1) - 2
-        full_probs = torch.ones(x_t.shape, device=x_t.device) / full_lengths
-        full_probs[rows, cols] = model_pred_probs * self.window_size / full_lengths
-        full_probs[
-            (x_t == self.pad_token_id)
-            | (x_t == self.tokenizer.cls_token_id)
-            | (x_t == self.tokenizer.eos_token_id)
-        ] = 0
-        full_probs = full_probs / full_probs.sum(dim=1, keepdims=True)
-        return full_probs
-
-    def p_sample(self, x, t, attn_mask, S, num_dels, temperature=1):
+    def p_sample(self, x, t, target_conditioning, attn_mask, S, num_dels, temperature=1):
         if num_dels.sum() == 0:
             return x, []
         b, l = x.shape
-        if self.window_size is not None and l > self.window_size:
-            model_probs = self.predict_with_windows(x, t, S)
-        else:
-            model_logits = self.model_predict(x, t, attn_mask, S)
-            model_probs = torch.softmax(model_logits, dim=-1)
+        model_logits = self.model_predict(x, t, attn_mask, S, target_conditioning)
+        model_probs = torch.softmax(model_logits, dim=-1)
         model_probs = (
             model_probs
             * (x != self.pad_token_id)
@@ -226,28 +197,17 @@ class PepSCISOR(pl.LightningModule):
         old_lengths = (x != self.pad_token_id).sum(dim=1)
         new_lengths = l - num_dels
 
-        out = (
-            torch.ones((b, int(new_lengths.max())), dtype=torch.int, device=x.device)
-            * self.pad_token_id
-        )
+        out = torch.ones((b, int(new_lengths.max())), dtype=torch.int, device=x.device) * self.pad_token_id
         deleted_indices = []
         for i in range(b):
             if num_dels[i] > 0:
                 if temperature == 0.0:
-                    sampled_indices = torch.topk(
-                        model_probs[i], int(num_dels[i]), dim=-1
-                    ).indices
+                    sampled_indices = torch.topk(model_probs[i], int(num_dels[i]), dim=-1).indices
                 else:
-                    tempered_probs = torch.softmax(
-                        torch.log(model_probs[i]) / temperature, dim=-1
-                    )
-                    sampled_indices = torch.multinomial(
-                        tempered_probs, int(num_dels[i])
-                    )
+                    tempered_probs = torch.softmax(torch.log(model_probs[i]) / temperature, dim=-1)
+                    sampled_indices = torch.multinomial(tempered_probs, int(num_dels[i]))
                 deleted_indices.append(sampled_indices.tolist())
-                out[i, : int(new_lengths[i])] = x[
-                    i, ~torch.isin(torch.arange(l, device=x.device), sampled_indices)
-                ]
+                out[i, : int(new_lengths[i])] = x[i, ~torch.isin(torch.arange(l, device=x.device), sampled_indices)]
             else:
                 deleted_indices.append([])
                 out[i, : int(new_lengths[i])] = x[i, : int(new_lengths[i])]
@@ -372,9 +332,7 @@ class PepSCISOR(pl.LightningModule):
 
         # Insert original sequences from x into randomly-selected indices of x_t
         for i in range(B):
-            insertion_indices = (
-                1 + torch.randperm(int(S[i] + Ls[i] - 2))[: Ls[i] - 2].sort().values
-            )
+            insertion_indices = (1 + torch.randperm(int(S[i] + Ls[i] - 2))[: Ls[i] - 2].sort().values)
             x_t[i, insertion_indices] = x[i, 1 : int(Ls[i]) - 1]
             x_t[i, int(S[i] + Ls[i]) - 1] = self.tokenizer.eos_token_id
             x_t[i, int(S[i] + Ls[i]) :] = self.pad_token_id
@@ -409,15 +367,6 @@ class PepSCISOR(pl.LightningModule):
             ts = torch.rand(x.shape[0], device=x.device) * self.t_max
         S, x_t = self.sample_point_given_t(x, ts)
         return ts, S, x_t
-
-    def get_window_indices(self, x_t):
-        full_lengths = (x_t != self.pad_token_id).sum(dim=1).unsqueeze(1) - 2
-        start = torch.rand(full_lengths.shape, device=x_t.device)
-        scaling = torch.where(
-            full_lengths > self.window_size, full_lengths - self.window_size, 0
-        )
-        start_idx = (start * scaling).floor().int() + 1
-        return start_idx + torch.arange(self.window_size, device=x_t.device)
 
     # def sample_point(self, x, attn_mask=None, rand_shape=None):
     #     t = torch.rand(x.shape[0], device=x.device) * self.t_max
@@ -499,32 +448,15 @@ class PepSCISOR(pl.LightningModule):
         return model
 
     def training_step(self, batch, batch_idx):
-        if batch[0].size(0) == 0:
-            # Create a dummy loss that still requires grad
-            dummy_param = next(self.parameters())
-            loss = dummy_param.sum() * 0.0  # requires grad, produces 0.0
-            info = {
-                "vb_loss": loss.detach().item(),
-                "t": torch.tensor(0.0, device=self.device),
-                "x_t_length": torch.tensor(0.0, device=self.device),
-            }
-        else:
-            if len(batch) == 2:
-                x, attn_mask = batch
-                loss, info = self.forward(x.long(), attn_mask)
-            elif len(batch) == 5:
-                x, t, S, x_t, log_alignments = batch
-                loss, info = self.forward_preprocessed(
-                    x.long(), t.float(), S, x_t.int(), log_alignments.float()
-                )
-                attn_mask = None
-            if self.sample_x is None:
-                self.sample_x = x[:1]
-                self.sample_a = None if attn_mask is None else attn_mask[:1]
+        x, t, S, x_t, log_alignments, target_conditioning = batch
+        loss, info = self.forward_preprocessed(x.long(), t.float(), S, x_t.int(), log_alignments.float(), target_conditioning.float()) 
+        if self.sample_x is None:
+            self.sample_x = x[:1]
+            self.sample_a = None
 
-            if torch.isnan(loss):
-                print("Loss is NaN! Exiting!")
-                exit()
+        if torch.isnan(loss):
+            print("Loss is NaN! Exiting!")
+            exit()
 
         self.log("train_loss", info["vb_loss"], sync_dist=True)
         # self.log('train_ce_loss', info['ce_loss'], sync_dist=True)
@@ -535,43 +467,22 @@ class PepSCISOR(pl.LightningModule):
         return loss
 
     def validation_step(self, batch, batch_idx):
-        if batch[0].size(0) == 0:
-            # Don't return yet because we need to log for sync_dist = True
-            info = {
-                "vb_loss": torch.tensor(0.0, device=self.device),
-                "x_0_length": torch.tensor(0.0, device=self.device),
-            }
-            kl_1 = 0.0
-        elif len(batch) == 2:
-            x, attn_mask = batch
-            loss, info = self.forward(x.long(), attn_mask)
-            kl_1 = self.get_kl_t1(x.long()).detach().item()
-        elif len(batch) == 5:
-            x, t, S, x_t, log_alignments = batch
-            loss, info = self.forward_preprocessed(
-                x.long(), t.float(), S, x_t.int(), log_alignments.float()
-            )
-            kl_1 = self.get_kl_t1(x.long()).detach().item()
+        x, t, S, x_t, log_alignments = batch
+        loss, info = self.forward_preprocessed(x.long(), t.float(), S, x_t.int(), log_alignments.float())
+        kl_1 = self.get_kl_t1(x.long()).detach().item()
 
-        self.log(
-            "val_l01", info["vb_loss"], on_step=True, on_epoch=True, sync_dist=True
-        )
+        self.log("val_l01", info["vb_loss"], on_step=True, on_epoch=True, sync_dist=True)
         self.log("val_l1", kl_1, on_step=True, on_epoch=True, sync_dist=True)
-        self.log(
-            "val_len_x", info["x_0_length"], on_step=True, on_epoch=True, sync_dist=True
-        )
+        self.log("val_len_x", info["x_0_length"], on_step=True, on_epoch=True, sync_dist=True)
         # self.log('val_ce_loss', info['ce_loss'], on_step=False, on_epoch=True, sync_dist=True)
-        loss_dict = {
+        return {
             # "val_ce_loss": info['ce_loss'],
             "val_l01": info["vb_loss"],
             "val_l1": kl_1,
         }
-        return loss_dict
 
     @rank_zero_only
-    def on_validation_epoch_end(
-        self,
-    ):
+    def on_validation_epoch_end(self):
         # generate image
         if self.sample_x is not None:
             with torch.no_grad():
@@ -646,16 +557,20 @@ class PepSCISOR(pl.LightningModule):
         }
         
     def tokenize_batch(self, batch):
-        tokenized_seqs = self.tokenizer([s[: self.max_len] for s in batch[0]]).input_ids
+        peptides, targets = batch
+        tokenized_seqs = self.tokenizer([s[: self.max_len] for s in peptides]).input_ids
         x = pad_sequence(
             [torch.tensor(s) for s in tokenized_seqs],
             batch_first=True,
             padding_value=self.pad_token_id,
         )
-        return x
+        return x.to(self.device), targets
 
+    @torch.no_grad()
     def process(self, batch, subbatch_size=64):
-        x = self.tokenize_batch(batch).to(self.device)
+        x, targets = self.tokenize_batch(batch)
+        input_ids = self.target_tokenizer(targets, return_tensors="pt").input_ids.to("cuda")
+        target_conditioning = self.target_encoder(input_ids)['last_hidden_state'].mean(dim=1)
         t, S, x_t = self.sample_point(x)
 
         lengths = (x_t != self.pad_token_id).sum(dim=1)
@@ -664,6 +579,7 @@ class PepSCISOR(pl.LightningModule):
         t = t[sorted_indices]
         S = S[sorted_indices]
         x_t = x_t[sorted_indices]
+        target_conditioning = target_conditioning[sorted_indices]
 
         log_alignments = torch.full(x_t.shape, float("-inf"), device=self.device)
 
@@ -677,9 +593,7 @@ class PepSCISOR(pl.LightningModule):
                 pad_id=self.pad_token_id,
             )[0]
 
-            log_alignments[i : i + subbatch_size, x_t_full_dims] = (
-                subbatch_log_aligments
-            )
+            log_alignments[i : i + subbatch_size, x_t_full_dims] = subbatch_log_aligments
 
         return (
             x.to(torch.int8),
@@ -687,4 +601,5 @@ class PepSCISOR(pl.LightningModule):
             S.to(torch.int16),
             x_t.to(torch.int8),
             log_alignments.to(torch.float16),
+            target_conditioning.to(torch.float16)
         )

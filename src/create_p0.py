@@ -14,12 +14,10 @@ def main():
     df = pd.read_csv("data/train.csv")
     counts = Counter()
     n_seqs = 0
-    for col in ["binder", "receptor"]:
-        if col not in df.columns:
-            raise ValueError(f"Column '{col}' not found in csv file")
-        for seq in df[col].dropna().astype(str):
-            counts.update(ch for ch in seq if ch in aa_to_id)
-            n_seqs += 1
+
+    for seq in df["binder"].dropna().astype(str):
+        counts.update(ch for ch in seq if ch in aa_to_id)
+        n_seqs += 1
 
     total = sum(counts.values())
     if total == 0:

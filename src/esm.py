@@ -124,6 +124,26 @@ class FAEsmEncoder(EsmEncoder):
             self.conditioning_embedder.mlp[2].weight.data.zero_()
             self.conditioning_embedder.mlp[2].bias.data.zero_()
 
+        if self.config.target_conditioning:
+            self.target_proj = nn.Sequential(
+                nn.LayerNorm(config.target_input_dim),
+                nn.Linear(
+                    config.target_input_dim,
+                    config.target_conditioning_dim),
+                nn.SiLU(),
+                nn.Linear(
+                    config.target_conditioning_dim,
+                    config.target_conditioning_dim)
+                )
+            self.film_target_layers = nn.ModuleList(
+                [
+                    nn.Linear(config.target_conditioning_dim, 2 * config.hidden_size)
+                    for _ in range(config.num_hidden_layers)
+                ]
+            )
+
+        self.null_target = nn.Parameter(torch.zeros(config.target_input_dim))
+
     def forward(
         self,
         hidden_states,
@@ -141,6 +161,7 @@ class FAEsmEncoder(EsmEncoder):
         conditioning=None,
         output_pad_fn=None,
         unpad_function=None,
+        target_conditioning=None,  # NEW parameter for target conditioning
     ):
         if self.gradient_checkpointing and self.training:
             if use_cache:
@@ -174,6 +195,15 @@ class FAEsmEncoder(EsmEncoder):
                 conditioning_emb = F.silu(
                     self.conditioning_embedder(conditioning.reshape(-1))
                 ).reshape(conditioning.shape + (-1,))
+
+        if self.use_film and getattr(self.config, "target_conditioning", False):
+            if target_conditioning is None:
+                target_conditioning = self.null_target.expand(batch_size, -1)
+            if target_conditioning.dim() == 2:          # (B, 1280) -> (B, 1, 1280)
+                target_conditioning = target_conditioning.unsqueeze(1)
+            target_emb = self.target_proj(target_conditioning)   # (B, 1, 128)
+        else:
+            target_emb = None
 
         next_decoder_cache = () if use_cache else None
         for i, layer_module in enumerate(self.layer):
@@ -214,6 +244,8 @@ class FAEsmEncoder(EsmEncoder):
             # New lines to apply FiLM modulation after layer processing
             if self.use_film and conditioning is not None:
                 film_params = self.film_layers[i](conditioning_emb)
+                if target_emb is not None:
+                    film_params = film_params + self.film_target_layers[i](target_emb)
                 # Split into scale and shift
                 scale, shift = film_params.chunk(2, dim=-1)
 
@@ -299,6 +331,7 @@ class FAEsmModel(EsmModel):
         output_hidden_states: Optional[bool] = None,
         return_dict: Optional[bool] = None,
         conditioning: Optional[torch.Tensor] = None,  # NEW parameter
+        target_conditioning: Optional[torch.Tensor] = None,  # NEW parameter
     ) -> Union[Tuple[torch.Tensor], BaseModelOutputWithPoolingAndCrossAttentions]:
         output_attentions = (
             output_attentions
@@ -405,6 +438,7 @@ class FAEsmModel(EsmModel):
             output_hidden_states=output_hidden_states,
             return_dict=return_dict,
             conditioning=conditioning,  # NEW: Pass conditioning to encoder
+            target_conditioning=target_conditioning,  # NEW: Pass target conditioning to encoder
             output_pad_fn=output_pad_fn if self.config.use_fa else None,
             unpad_function=lambda h: unpad(h, attention_mask),
         )
@@ -437,6 +471,8 @@ class FAEsmForMaskedLM(EsmForMaskedLM):
         # NEW: Make sure use_film is set in config
         config.use_film = getattr(config, "use_film", True)
         config.conditioning_dim = getattr(config, "conditioning_dim", 128)
+        config.target_conditioning = getattr(config, "target_conditioning", True)
+        config.target_conditioning_dim = getattr(config, "target_conditioning_dim", 128)
 
         EsmPreTrainedModel.__init__(self, config)
         self.esm = FAEsmModel(config, add_pooling_layer=False)
@@ -468,6 +504,7 @@ class FAEsmForMaskedLM(EsmForMaskedLM):
         encoder_hidden_states=None,
         encoder_attention_mask=None,
         conditioning=None,  # New parameter for S or t
+        target_conditioning=None,  # New parameter for target conditioning
     ):
         attention_mask = input_ids.ne(self.pad_id)
         outputs = self.esm(
@@ -477,6 +514,7 @@ class FAEsmForMaskedLM(EsmForMaskedLM):
             encoder_attention_mask=encoder_attention_mask,
             output_hidden_states=output_hidden_states,  # For the hidden states
             conditioning=conditioning,  # NEW: Pass conditioning to model
+            target_conditioning=target_conditioning,  # NEW: Pass target conditioning to model
         )
         sequence_output = outputs[0]
         logits = self.lm_head(sequence_output)
@@ -498,6 +536,8 @@ class FAEsmForMaskedLM(EsmForMaskedLM):
         use_fa=True,
         use_film=True,
         conditioning_dim=128,
+        target_conditioning=True,
+        target_conditioning_dim=128,
         load_pretrained_weights=True,
         *model_args,
         **kwargs,
@@ -506,6 +546,8 @@ class FAEsmForMaskedLM(EsmForMaskedLM):
         config.use_fa = use_fa
         config.use_film = use_film
         config.conditioning_dim = conditioning_dim
+        config.target_conditioning = target_conditioning
+        config.target_conditioning_dim = target_conditioning_dim
 
         model = cls(config, *model_args, **kwargs)
         if load_pretrained_weights:

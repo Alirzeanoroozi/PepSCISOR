@@ -1,19 +1,18 @@
 import os
-
 import pandas as pd
 import torch
 import torch.nn.functional as F
 from tqdm import tqdm
 
-from SCISOR.shortening_scud import ShorteningSCUD
+from src.pep_scisor import PepSCISOR
 
-url = "https://huggingface.co/SCISOR/SCISOR/resolve/main/SCISOR_U90_S.ckpt"
+path = "checkpoints/SCISOR_U90_S.ckpt" # "checkpoints/SCISOR_U90_S.ckpt" or "checkpoints/SCISOR_U90_L.ckpt"
 batch_size = 32
 input_seqs_path = "sampled_sequences.fasta"
 shrink_pct = 10
 temperature = 1
 save_file_path = "shrunk_sequences.fasta"
-
+device = "cuda" if torch.cuda.is_available() else "cpu"
 
 def read_fasta_to_df(fasta_file):
     with open(fasta_file, "r") as file:
@@ -35,7 +34,6 @@ def read_fasta_to_df(fasta_file):
     df = pd.DataFrame(sequences).drop_duplicates()
     return df.head(100).query("Length <= 1000").reset_index(drop=True)
 
-
 def untokenize(seq, tokenizer):
     out = (
         tokenizer.decode(seq)
@@ -46,7 +44,6 @@ def untokenize(seq, tokenizer):
     )
     return out
 
-
 def save_sequences_to_fasta(fasta_file, seqs, headers):
     if os.path.dirname(fasta_file):
         os.makedirs(os.path.dirname(fasta_file), exist_ok=True)
@@ -54,17 +51,9 @@ def save_sequences_to_fasta(fasta_file, seqs, headers):
         for header, seq in zip(headers, seqs):
             f.write(f">{header}\n{seq}\n")
 
-
-device = "cuda" if torch.cuda.is_available() else "cpu"
-
-model = ShorteningSCUD.load_from_checkpoint(url)
+model = PepSCISOR.load_from_checkpoint(path)
 model.to(device)
 model.eval()
-model.p0 = torch.load("p0.pt")
-rate = 1 / 1.1
-model.alpha = lambda t: (1 - t) ** rate
-model.beta = lambda t: rate / (1 - t)
-
 
 original_protein_df = read_fasta_to_df(input_seqs_path)
 seq_lengths = torch.tensor(original_protein_df.Length.values, device=model.device)
